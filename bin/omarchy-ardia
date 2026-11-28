@@ -1,0 +1,436 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+resolve_self_dir() {
+  local src="${BASH_SOURCE[0]}"
+  local dir target
+  while [[ -L "$src" ]]; do
+    dir="$(cd -- "$(dirname -- "$src")" && pwd)"
+    target="$(readlink "$src")"
+    [[ "$target" == /* ]] && src="$target" || src="$dir/$target"
+  done
+  cd -- "$(dirname -- "$src")" && pwd
+}
+
+BIN_DIR="$(resolve_self_dir)"
+SYNC_BIN="$BIN_DIR/omarchy-ardia-sync"
+if [[ ! -x "$SYNC_BIN" ]] && command -v omarchy-ardia-sync >/dev/null 2>&1; then
+  SYNC_BIN="$(command -v omarchy-ardia-sync)"
+fi
+
+REPO_ROOT="$(cd -- "$BIN_DIR/.." && pwd)"
+XDG_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
+XDG_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+XDG_STATE="${XDG_STATE_HOME:-$HOME/.local/state}"
+OMARCHY_CONF="$XDG_CONFIG/omarchy/ardia.conf"
+
+if [[ -n "${ARDIA_DATA_DIR:-}" ]]; then
+  ARDIA_DATA="$ARDIA_DATA_DIR"
+elif [[ -n "${ARDIA_CONFIG_HOME:-}" ]]; then
+  ARDIA_DATA="$ARDIA_CONFIG_HOME/ardia"
+else
+  ARDIA_DATA="$XDG_CONFIG/ardia"
+fi
+ARDIA_CONFIG_DIR="$ARDIA_DATA/config"
+ARDIA_SOCK="$ARDIA_DATA/ArdiaControl.sock"
+ARDIA_CLI_BIN="${ARDIA_CLI_HOME:-$XDG_DATA/ardia/cli}/current/bin/ardia"
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-ardia <command> [options]
+
+Commands:
+  sync [args...]          Sync the active Omarchy theme, corners, fonts, and backdrop to Ardia
+  status                  Show installation, theme, socket, and integration status
+  check                   Validate Ardia config.json and themes/omarchy.json
+  default-browser         Set ardia.desktop as the XDG default web browser
+  install-ardia [opts]    Download, verify, and install Ardia Linux x64 from GitHub Releases
+                          Options: --version <ver> | --nightly | --pkg (Arch makepkg)
+  restore [--remove-theme]
+                          Restore Ardia config.json (theme -> null) and saved profile backdrops
+  config [--init]         Show ~/.config/omarchy/ardia.conf (or initialize from sample)
+  help                    Show this help message
+EOF
+}
+
+find_ardia_desktop() {
+  local data_dirs="${XDG_DATA}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  local IFS=':'
+  local dir
+  for dir in $data_dirs; do
+    [[ -n "$dir" && -f "$dir/applications/ardia.desktop" ]] && {
+      printf '%s\n' "$dir/applications/ardia.desktop"
+      return 0
+    }
+  done
+  return 1
+}
+
+cmd_status() {
+  local ardia_bin="not found"
+  command -v ardia >/dev/null 2>&1 && ardia_bin="$(command -v ardia)"
+
+  local desktop_path="not found"
+  desktop_path="$(find_ardia_desktop 2>/dev/null || printf 'not found')"
+
+  local default_browser="unknown"
+  if command -v omarchy-cmd-default-browser >/dev/null 2>&1; then
+    default_browser="$(omarchy-cmd-default-browser 2>/dev/null || printf 'unknown')"
+  elif command -v xdg-settings >/dev/null 2>&1; then
+    default_browser="$(env -u BROWSER XDG_CURRENT_DESKTOP= xdg-settings get default-web-browser 2>/dev/null || printf 'unknown')"
+  fi
+
+  local theme_dir="" theme_name="none" theme_mode="unknown"
+  if [[ -d "$XDG_STATE/omarchy/current/theme" ]]; then
+    theme_dir="$XDG_STATE/omarchy/current/theme"
+  elif [[ -d "$XDG_CONFIG/omarchy/current/theme" ]]; then
+    theme_dir="$XDG_CONFIG/omarchy/current/theme"
+  fi
+  if [[ -f "$XDG_STATE/omarchy/current/theme.name" ]]; then
+    theme_name="$(<"$XDG_STATE/omarchy/current/theme.name")"
+  elif [[ -n "$theme_dir" ]]; then
+    theme_name="$(basename "$theme_dir")"
+  fi
+  if [[ -n "$theme_dir" ]] && command -v python3 >/dev/null 2>&1 && [[ -x "$SYNC_BIN" ]]; then
+    theme_mode="$(python3 -c '
+import importlib.machinery, importlib.util, pathlib, sys
+loader = importlib.machinery.SourceFileLoader("sync", sys.argv[1])
+spec = importlib.util.spec_from_loader("sync", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+try:
+    _, m = mod.resolve_palette(pathlib.Path(sys.argv[2]))
+    print(m)
+except Exception:
+    print("unknown")
+' "$SYNC_BIN" "$theme_dir" 2>/dev/null || printf 'unknown')"
+  fi
+
+  local cfg_status="missing" active_theme="none"
+  if [[ -f "$ARDIA_CONFIG_DIR/config.json" ]]; then
+    cfg_status="$ARDIA_CONFIG_DIR/config.json"
+    active_theme="$(python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    print(d.get("theme"))
+except Exception:
+    print("unreadable")
+' "$ARDIA_CONFIG_DIR/config.json" 2>/dev/null || printf 'unknown')"
+  fi
+
+  local theme_json_status="missing"
+  [[ -f "$ARDIA_CONFIG_DIR/themes/omarchy.json" ]] && theme_json_status="$ARDIA_CONFIG_DIR/themes/omarchy.json"
+
+  local sock_status="not listening (enable Settings > Advanced > Command line and automation > ardia command for live sidebar backdrop)"
+  if [[ -S "$ARDIA_SOCK" ]]; then
+    sock_status="listening ($ARDIA_SOCK)"
+  fi
+
+  local hypr_status="not installed"
+  if [[ -f "$XDG_CONFIG/hypr/ardia.lua" ]]; then
+    if [[ -f "$XDG_CONFIG/hypr/hyprland.lua" ]] && grep -q 'require("hypr\.ardia")' "$XDG_CONFIG/hypr/hyprland.lua"; then
+      hypr_status="installed & loaded in hyprland.lua"
+    else
+      hypr_status="installed ($XDG_CONFIG/hypr/ardia.lua)"
+    fi
+  fi
+
+  local icons_status="missing"
+  if [[ -f "$XDG_CONFIG/omarchy/icons/papercraft/ardia.svg.tpl" && -f "$XDG_CONFIG/omarchy/icons/arcade/ardia.svg.tpl" ]]; then
+    icons_status="installed (papercraft, arcade)"
+  fi
+  if [[ "$desktop_path" != "not found" && -f "$desktop_path" ]]; then
+    local desktop_icon
+    desktop_icon="$(grep -m1 '^Icon=' "$desktop_path" | cut -d= -f2- || true)"
+    if [[ "$desktop_icon" == /* ]]; then
+      icons_status+=" (note: $desktop_path hardcodes Icon=$desktop_icon; set Icon=ardia for dynamic icons)"
+    fi
+  fi
+
+  cat <<EOF
+Ardia binary:      $ardia_bin
+Desktop entry:     $desktop_path
+Default browser:   $default_browser
+Omarchy theme:     $theme_name ($theme_mode)
+Ardia config:      $cfg_status (theme=$active_theme)
+Ardia theme file:  $theme_json_status
+Control socket:    $sock_status
+Theme-set hook:    $([[ -x "$XDG_CONFIG/omarchy/hooks/theme-set.d/ardia" ]] && echo "installed" || echo "missing")
+Font-set hook:     $([[ -x "$XDG_CONFIG/omarchy/hooks/font-set.d/ardia" ]] && echo "installed" || echo "missing")
+Theme template:    $([[ -f "$XDG_CONFIG/omarchy/themed/ardia.json.tpl" ]] && echo "installed" || echo "missing")
+Hyprland rules:    $hypr_status
+App icons:         $icons_status
+User config:       $([[ -f "$OMARCHY_CONF" ]] && echo "$OMARCHY_CONF" || echo "defaults (no $OMARCHY_CONF)")
+EOF
+}
+
+cmd_check() {
+  local rc=0
+  "$SYNC_BIN" --check || rc=$?
+  if [[ -x "$ARDIA_CLI_BIN" ]]; then
+    echo "Running Ardia CLI check ($ARDIA_CLI_BIN config check)..."
+    "$ARDIA_CLI_BIN" config check || rc=$?
+  fi
+  return "$rc"
+}
+
+cmd_default_browser() {
+  local desktop_file
+  if ! desktop_file="$(find_ardia_desktop)"; then
+    echo "omarchy-ardia: ardia.desktop was not found in XDG application directories." >&2
+    echo "Install Ardia first (e.g. 'omarchy-ardia install-ardia')." >&2
+    return 1
+  fi
+  if ! command -v xdg-settings >/dev/null 2>&1; then
+    echo "omarchy-ardia: xdg-settings not found on PATH." >&2
+    return 1
+  fi
+
+  env -u BROWSER XDG_CURRENT_DESKTOP= xdg-settings set default-web-browser ardia.desktop
+  if command -v omarchy-cmd-default-browser >/dev/null 2>&1; then
+    echo "Default browser is now: $(omarchy-cmd-default-browser)"
+  else
+    echo "Default browser set to ardia.desktop ($desktop_file)"
+  fi
+}
+
+cmd_config() {
+  local init=0
+  if [[ "${1:-}" == "--init" ]]; then
+    init=1
+  elif [[ $# -gt 0 ]]; then
+    echo "Usage: omarchy-ardia config [--init]" >&2
+    return 2
+  fi
+
+  if (( init )); then
+    local sample=""
+    for cand in "$REPO_ROOT/config/ardia.conf.sample" "$XDG_CONFIG/omarchy/ardia.conf.sample"; do
+      [[ -f "$cand" ]] && { sample="$cand"; break; }
+    done
+    if [[ -z "$sample" ]]; then
+      echo "omarchy-ardia: ardia.conf.sample not found" >&2
+      return 1
+    fi
+    if [[ -e "$OMARCHY_CONF" ]]; then
+      echo "Config already exists: $OMARCHY_CONF"
+    else
+      mkdir -p "$(dirname -- "$OMARCHY_CONF")"
+      cp "$sample" "$OMARCHY_CONF"
+      echo "Created $OMARCHY_CONF"
+    fi
+    return 0
+  fi
+
+  echo "Config path: $OMARCHY_CONF"
+  if [[ -f "$OMARCHY_CONF" ]]; then
+    cat "$OMARCHY_CONF"
+  else
+    echo "(not created; using built-in defaults — run 'omarchy-ardia config --init' to create)"
+  fi
+}
+
+verify_sha256_file() {
+  local sha_file="$1"
+  local dir
+  dir="$(cd -- "$(dirname -- "$sha_file")" && pwd)"
+  local base
+  base="$(basename -- "$sha_file")"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$dir" && sha256sum -c "$base")
+  elif command -v shasum >/dev/null 2>&1; then
+    (cd "$dir" && shasum -a 256 -c "$base")
+  else
+    echo "omarchy-ardia: neither sha256sum nor shasum found to verify download." >&2
+    return 1
+  fi
+}
+
+cmd_install_ardia() {
+  local version="" nightly=0 use_pkg=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --version)
+        version="${2:?--version requires a value (e.g. 0.2.49)}"
+        shift 2
+        ;;
+      --nightly)
+        nightly=1
+        shift
+        ;;
+      --pkg)
+        use_pkg=1
+        shift
+        ;;
+      -h|--help)
+        echo "Usage: omarchy-ardia install-ardia [--version <ver> | --nightly] [--pkg]"
+        return 0
+        ;;
+      *)
+        echo "omarchy-ardia install-ardia: unknown option '$1'" >&2
+        return 2
+        ;;
+    esac
+  done
+
+  if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
+    echo "omarchy-ardia install-ardia: Ardia Linux packages require x86_64 Linux." >&2
+    return 1
+  fi
+  for tool in curl python3 tar; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "omarchy-ardia install-ardia: missing required tool '$tool'" >&2
+      return 1
+    fi
+  done
+
+  local release_info
+  release_info="$(python3 - "$version" "$nightly" <<'PY'
+import json, re, sys, urllib.request
+
+version, nightly = sys.argv[1], sys.argv[2] == "1"
+if version:
+    tag = version if version.startswith("v") else f"v{version}"
+    url = f"https://api.github.com/repos/ardia-browser/ardia/releases/tags/{tag}"
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "omarchy-ardia"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        releases = [json.loads(r.read().decode("utf-8"))]
+else:
+    url = "https://api.github.com/repos/ardia-browser/ardia/releases?per_page=25"
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "omarchy-ardia"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        releases = json.loads(r.read().decode("utf-8"))
+
+for rel in releases:
+    tag = rel.get("tag_name", "")
+    if not re.match(r"^v\d+\.\d+\.\d+", tag):
+        continue
+    if not version:
+        if nightly and not rel.get("prerelease"):
+            continue
+        if not nightly and rel.get("prerelease"):
+            continue
+    assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
+    tar_name = next((n for n in assets if re.match(r"^Ardia-.*-linux-x64\.tar\.xz$", n)), None)
+    sha_name = f"{tar_name}.sha256" if tar_name else None
+    if tar_name and sha_name in assets:
+        print(tag)
+        print(tar_name)
+        print(assets[tar_name])
+        print(sha_name)
+        print(assets[sha_name])
+        sys.exit(0)
+
+sys.exit("No matching Ardia Linux x64 release found")
+PY
+)"
+  local tag tar_name tar_url sha_name sha_url
+  {
+    IFS= read -r tag
+    IFS= read -r tar_name
+    IFS= read -r tar_url
+    IFS= read -r sha_name
+    IFS= read -r sha_url
+  } <<<"$release_info"
+
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' RETURN
+
+  echo "Downloading Ardia $tag ($tar_name)..."
+  curl -fsSL "$tar_url" -o "$tmpdir/$tar_name"
+  curl -fsSL "$sha_url" -o "$tmpdir/$sha_name"
+  verify_sha256_file "$tmpdir/$sha_name"
+
+  if (( use_pkg )); then
+    if ! command -v makepkg >/dev/null 2>&1; then
+      echo "omarchy-ardia install-ardia: --pkg requires makepkg (Arch Linux)." >&2
+      return 1
+    fi
+    local pkgver="${tag#v}"
+    pkgver="${pkgver//-nightly/nightly}"
+    local sha256
+    sha256="$(awk '{print $1; exit}' "$tmpdir/$sha_name")"
+    cat >"$tmpdir/PKGBUILD" <<EOF
+pkgname=ardia-bin
+pkgver=${pkgver}
+pkgrel=1
+pkgdesc="A Chromium-based browser with Arc's sidebar and Dia's polish"
+arch=('x86_64')
+url="https://ardia.dev"
+license=('GPL-3.0-only')
+depends=(
+  'alsa-lib' 'at-spi2-core' 'cairo' 'dbus' 'expat' 'glib2' 'glibc' 'gtk3' 'hicolor-icon-theme' 'libcups'
+  'libgcc' 'libx11' 'libxcb' 'libxcomposite' 'libxdamage' 'libxext' 'libxfixes' 'libxkbcommon' 'libxrandr'
+  'mesa' 'nspr' 'nss' 'pango' 'polkit' 'systemd-libs' 'ttf-liberation' 'xdg-utils'
+)
+optdepends=(
+  'libsecret: encrypt saved passwords with the Secret Service keyring'
+  'kwallet: encrypt saved passwords with KWallet'
+  'polkit-gnome: a polkit agent to confirm it is you before secrets are shown'
+)
+provides=('ardia')
+conflicts=('ardia')
+options=('!strip' '!debug')
+source=("${tar_name}")
+sha256sums=('${sha256}')
+
+package() {
+  "\$srcdir/ardia/install.sh" --prefix /usr --destdir "\$pkgdir"
+  [ ! -f "\$pkgdir/usr/lib/ardia/chrome-sandbox" ] || chmod 4755 "\$pkgdir/usr/lib/ardia/chrome-sandbox"
+}
+EOF
+    (cd "$tmpdir" && makepkg -si --needed)
+  else
+    tar -xJf "$tmpdir/$tar_name" -C "$tmpdir"
+    if [[ ! -x "$tmpdir/ardia/install.sh" ]]; then
+      echo "omarchy-ardia install-ardia: extracted archive missing ardia/install.sh" >&2
+      return 1
+    fi
+    if [[ "$(id -u)" -eq 0 ]]; then
+      "$tmpdir/ardia/install.sh" --prefix /usr
+    else
+      sudo "$tmpdir/ardia/install.sh" --prefix /usr
+    fi
+  fi
+
+  echo "Ardia $tag installed. Run 'omarchy-ardia sync' to apply the current Omarchy theme."
+}
+
+cmd="${1:-help}"
+if (( $# > 0 )); then
+  shift
+fi
+
+case "$cmd" in
+  sync)
+    exec "$SYNC_BIN" "$@"
+    ;;
+  status)
+    cmd_status "$@"
+    ;;
+  check)
+    cmd_check "$@"
+    ;;
+  default-browser)
+    cmd_default_browser "$@"
+    ;;
+  install-ardia)
+    cmd_install_ardia "$@"
+    ;;
+  restore)
+    exec "$SYNC_BIN" --restore "$@"
+    ;;
+  config)
+    cmd_config "$@"
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    echo "omarchy-ardia: unknown command '$cmd'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,1565 @@
+#!/usr/bin/env python3
+"""Sync the active Omarchy theme, corners, fonts, and sidebar backdrop to Ardia."""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+# Exact Ardia color regex and role schema from:
+#   apps/browser/src/lib/themeFile.ts
+#   apps/browser/src/lib/themeLook.ts
+#   apps/browser/src/components/ui/tokens.ts
+_CHANNEL = r"\s*(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\s*"
+_ALPHA = r"\s*(?:0|1|0?\.\d+|1\.0+)\s*"
+COLOR_PATTERN = (
+    rf"^(?:#[0-9A-Fa-f]{{3}}|#[0-9A-Fa-f]{{6}}|#[0-9A-Fa-f]{{8}}"
+    rf"|rgb\({_CHANNEL},{_CHANNEL},{_CHANNEL}\)"
+    rf"|rgba\({_CHANNEL},{_CHANNEL},{_CHANNEL},{_ALPHA}\))$"
+)
+COLOR_RE = re.compile(COLOR_PATTERN)
+THEME_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+PLUGIN_THEME_RE = re.compile(r"^plugin:[a-z0-9][a-z0-9-]{0,39}/[A-Za-z0-9_-]{1,40}$")
+FAMILY_RE = re.compile(r"^\S(.{0,62}\S)?$")
+SYMBOL_RE = re.compile(r"^[a-z0-9]+(\.[a-z0-9]+)*$")
+
+NUMBER_ROLES: dict[str, tuple[float, float]] = {
+    "grain": (0.0, 1.0),
+    "panelShadowOpacity": (0.0, 1.0),
+    "tabSelectedShadowRadius": (0.0, 100.0),
+}
+PAIR_ROLES: frozenset[str] = frozenset({"tabSelectedBorder"})
+COLOR_ROLES: frozenset[str] = frozenset(
+    {
+        "card",
+        "cardEdge",
+        "divider",
+        "textPrimary",
+        "textTab",
+        "textSecondary",
+        "textTertiary",
+        "icon",
+        "iconDisabled",
+        "mark",
+        "tabHover",
+        "tabPressed",
+        "tabSelected",
+        "tabSelectedText",
+        "tabSelectedShadow",
+        "pinnedResting",
+        "pinnedRestingStroke",
+        "pinnedSelectedFill",
+        "pinnedSelectedRim",
+        "pinnedSelectedOutline",
+        "toolbarHover",
+        "toolbarPressed",
+        "urlPill",
+        "panel",
+        "panelBorder",
+        "scrim",
+        "rowSelected",
+        "rowHover",
+        "commandBarSelected",
+        "commandBarHover",
+        "selection",
+        "placeholder",
+        "chipBorder",
+        "chipText",
+        "goButton",
+        "goButtonHover",
+        "goButtonPressed",
+        "goButtonIdle",
+        "ntpBarSolid",
+        "ntpBarBorder",
+        "accent",
+        "faviconTile",
+        "dropZoneFill",
+        "popoverFill",
+        "popoverTint",
+        "popoverBorder",
+        "popoverRowPressed",
+        "promptFill",
+        "promptFillHover",
+        "promptFillPressed",
+        "toggleOff",
+        "tooltipFill",
+        "tooltipRing",
+        "tooltipText",
+        "onPrimary",
+        "ringRadioFill",
+        "ringRadioBorder",
+        "ringRadioOn",
+        "hudCloseFill",
+        "hudCloseHover",
+        "hudCloseBorder",
+        "hudCloseGlyph",
+        "groupFill",
+        "groupBorder",
+        "control",
+        "controlHover",
+        "controlPressed",
+        "controlBorder",
+        "field",
+        "fieldBorder",
+        "switchOff",
+        "knobBorder",
+        "formAccent",
+        "formAccentPressed",
+        "onAccent",
+        "destructive",
+        "warning",
+        "success",
+        "searchFlash",
+        "badgeFill",
+        "chipFill",
+        "progressTrack",
+        "toastFill",
+    }
+)
+ALL_ROLES: frozenset[str] = COLOR_ROLES | PAIR_ROLES | frozenset(NUMBER_ROLES)
+
+TYPE_SIZE_BOUNDS: dict[str, tuple[int, int]] = {
+    "badge": (7, 14),
+    "tiny": (8, 16),
+    "caption": (8, 18),
+    "small": (9, 19),
+    "body": (10, 21),
+    "title": (11, 24),
+    "large": (13, 27),
+}
+FONT_WEIGHTS: frozenset[str] = frozenset({"100", "200", "300", "400", "500", "600", "700", "800", "900"})
+RADIUS_BOUNDS: dict[str, tuple[int, int]] = {
+    "row": (0, 24),
+    "pinned": (0, 24),
+    "tile": (0, 24),
+    "control": (0, 12),
+    "toolbar": (0, 24),
+    "panel": (0, 28),
+    "sheet": (0, 32),
+}
+CHROME_PARTS: frozenset[str] = frozenset(
+    {"pinned", "newTab", "addressField", "navButtons", "sidebarButton", "downloads", "profile"}
+)
+PLACES: frozenset[str] = frozenset({"top", "bottom"})
+LOOK_KEYS: frozenset[str] = frozenset({"type", "metrics", "layout", "icons"})
+THEME_TOP_KEYS: frozenset[str] = frozenset({"$schema", "dark", "light", *LOOK_KEYS})
+
+DEFAULT_CONF: dict[str, str] = {
+    "OMARCHY_ARDIA_BACKDROP": "all",
+    "OMARCHY_ARDIA_ACCENT_GRADIENT": "subtle",
+    "OMARCHY_ARDIA_SYNC_APPEARANCE": "1",
+    "OMARCHY_ARDIA_SYNC_CORNERS": "1",
+    "OMARCHY_ARDIA_SYNC_FONT": "mono",
+}
+LEGACY_CONF_MAP: dict[str, str] = {
+    "ARDIA_OMARCHY_BACKDROP": "OMARCHY_ARDIA_BACKDROP",
+    "ARDIA_OMARCHY_ACCENT_GRADIENT": "OMARCHY_ARDIA_ACCENT_GRADIENT",
+    "ARDIA_OMARCHY_SYNC_APPEARANCE": "OMARCHY_ARDIA_SYNC_APPEARANCE",
+    "ARDIA_OMARCHY_SYNC_CORNERS": "OMARCHY_ARDIA_SYNC_CORNERS",
+    "ARDIA_OMARCHY_SYNC_FONT": "OMARCHY_ARDIA_SYNC_FONT",
+}
+
+
+def is_num(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def normalize_hex(value: str) -> str | None:
+    """Normalize #RGB, #RRGGBB, #RRGGBBAA, 0xAARRGGBB, or rgb/rgba to #rrggbb."""
+    s = value.strip()
+    if re.fullmatch(r"#[0-9A-Fa-f]{6}", s):
+        return s.lower()
+    if re.fullmatch(r"#[0-9A-Fa-f]{3}", s):
+        return "#" + "".join(c * 2 for c in s[1:]).lower()
+    if re.fullmatch(r"#[0-9A-Fa-f]{8}", s):
+        return s[:7].lower()
+    m = re.fullmatch(r"0[xX]([0-9A-Fa-f]{8})", s)
+    if m:
+        return "#" + m.group(1)[2:].lower()
+    m = re.fullmatch(r"[Rr][Gg][Bb][Aa]?\(\s*([0-9A-Fa-f]{6})(?:[0-9A-Fa-f]{2})?\s*\)", s)
+    if m:
+        return "#" + m.group(1).lower()
+    m = re.fullmatch(
+        r"[Rr][Gg][Bb][Aa]?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*[0-9.]+\s*)?\)",
+        s,
+    )
+    if m:
+        r, g, b = (min(255, int(m.group(i))) for i in (1, 2, 3))
+        return f"#{r:02x}{g:02x}{b:02x}"
+    return None
+
+
+def hex_to_rgb(color: str) -> tuple[int, int, int]:
+    h = normalize_hex(color)
+    if not h:
+        raise ValueError(f"Invalid hex color: {color!r}")
+    return int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+
+
+def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    r, g, b = (max(0, min(255, int(c))) for c in rgb)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def mix_hex(start: str, end: str, ratio: float) -> str:
+    """Linear RGB mix matching Omarchy's mix_color rounding."""
+    t = max(0.0, min(1.0, float(ratio)))
+    sr, sg, sb = hex_to_rgb(start)
+    er, eg, eb = hex_to_rgb(end)
+    r = int(sr * (1.0 - t) + er * t + 0.5)
+    g = int(sg * (1.0 - t) + eg * t + 0.5)
+    b = int(sb * (1.0 - t) + eb * t + 0.5)
+    return rgb_to_hex((r, g, b))
+
+
+def rgba_str(color: str, alpha: float) -> str:
+    """Format an rgba(r,g,b,a) string accepted by Ardia's themeFile.ts COLOR_PATTERN."""
+    r, g, b = hex_to_rgb(color)
+    a = max(0.0, min(1.0, float(alpha)))
+    if a <= 0.0:
+        a_str = "0"
+    elif a >= 1.0:
+        a_str = "1"
+    else:
+        a_str = f"{a:.3f}".rstrip("0").rstrip(".")
+        if a_str in ("", "0."):
+            a_str = "0"
+    return f"rgba({r},{g},{b},{a_str})"
+
+
+def relative_luminance(color: str) -> float:
+    """WCAG 2.1 relative luminance in [0, 1]."""
+    r, g, b = (c / 255.0 for c in hex_to_rgb(color))
+
+    def lin(v: float) -> float:
+        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def contrast_ratio(c1: str, c2: str) -> float:
+    l1 = relative_luminance(c1)
+    l2 = relative_luminance(c2)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def best_ink(bg: str, candidates: list[str], min_ratio: float = 4.5) -> str:
+    """Return the first candidate meeting min_ratio, or the highest-contrast candidate."""
+    normalized = [normalize_hex(c) or "#ffffff" for c in candidates]
+    for c in normalized:
+        if contrast_ratio(c, bg) >= min_ratio:
+            return c
+    return max(normalized, key=lambda c: contrast_ratio(c, bg))
+
+
+def composite_over(fg: str, bg: str, alpha: float) -> str:
+    return mix_hex(bg, fg, alpha)
+
+
+def load_user_conf(conf_path: Path) -> dict[str, str]:
+    """Read optional ~/.config/omarchy/ardia.conf; environment variables take precedence."""
+    cfg = dict(DEFAULT_CONF)
+    if conf_path.is_file():
+        legacy_file_vals: dict[str, str] = {}
+        new_file_keys: set[str] = set()
+        for raw_line in conf_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if (len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'")):
+                val = val[1:-1]
+            elif "#" in val:
+                val = val.split("#", 1)[0].strip()
+            if not val:
+                continue
+            if key in DEFAULT_CONF:
+                cfg[key] = val
+                new_file_keys.add(key)
+            elif key in LEGACY_CONF_MAP:
+                legacy_file_vals[LEGACY_CONF_MAP[key]] = val
+        for canonical_key, legacy_val in legacy_file_vals.items():
+            if canonical_key not in new_file_keys:
+                cfg[canonical_key] = legacy_val
+    for legacy_key, canonical_key in LEGACY_CONF_MAP.items():
+        legacy_env = os.environ.get(legacy_key)
+        if legacy_env is not None and legacy_env != "":
+            cfg[canonical_key] = legacy_env
+    for key in DEFAULT_CONF:
+        env_val = os.environ.get(key)
+        if env_val is not None and env_val != "":
+            cfg[key] = env_val
+    return cfg
+
+
+def resolve_paths() -> dict[str, Path]:
+    home = Path.home()
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    xdg_state = Path(os.environ.get("XDG_STATE_HOME") or (home / ".local" / "state"))
+    xdg_runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+
+    # Follow Ardia's exact Linux data dir resolution (docs/config.md)
+    if os.environ.get("ARDIA_DATA_DIR"):
+        ardia_data = Path(os.environ["ARDIA_DATA_DIR"])
+    elif os.environ.get("ARDIA_CONFIG_HOME"):
+        ardia_data = Path(os.environ["ARDIA_CONFIG_HOME"]) / "ardia"
+    else:
+        ardia_data = xdg_config / "ardia"
+
+    return {
+        "home": home,
+        "xdg_config": xdg_config,
+        "xdg_state": xdg_state,
+        "xdg_runtime": xdg_runtime,
+        "omarchy_conf": xdg_config / "omarchy" / "ardia.conf",
+        "omarchy_user_themes": xdg_config / "omarchy" / "themes",
+        "omarchy_system_themes": Path(os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy") / "themes",
+        "omarchy_current_theme": xdg_state / "omarchy" / "current" / "theme",
+        "omarchy_current_name": xdg_state / "omarchy" / "current" / "theme.name",
+        "omarchy_legacy_theme": xdg_config / "omarchy" / "current" / "theme",
+        "ardia_data": ardia_data,
+        "ardia_config_dir": ardia_data / "config",
+        "ardia_sock": ardia_data / "ArdiaControl.sock",
+        "backup_looks": xdg_state / "omarchy" / "ardia-original-looks.json",
+        "theme_lock": xdg_runtime / "omarchy-theme-set.lock",
+    }
+
+
+def parse_colors_toml(colors_file: Path) -> dict[str, str]:
+    """Parse Omarchy colors.toml matching bin/omarchy-theme-color semantics."""
+    raw: dict[str, str] = {}
+    if not colors_file.is_file():
+        return raw
+    for line in colors_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        key = key.strip().strip('"').strip("'")
+        if not key or key.startswith("#"):
+            continue
+        val = val.strip()
+        if val.startswith(('"', "'")):
+            q = val[0]
+            end = val.find(q, 1)
+            val = val[1:end] if end != -1 else val[1:]
+        else:
+            if "#" in val:
+                val = val.split("#", 1)[0]
+            val = val.strip()
+        if key and val:
+            raw[key] = val
+    return raw
+
+
+def parse_alacritty_toml(alacritty_file: Path) -> dict[str, str]:
+    """Fallback palette extraction for legacy Omarchy themes with only alacritty.toml."""
+    raw: dict[str, str] = {}
+    if not alacritty_file.is_file():
+        return raw
+    section = ""
+    for line in alacritty_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            section = s[1:-1].strip()
+            continue
+        if "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip().strip('"').strip("'")
+        v = v.strip()
+        if v.startswith(('"', "'")):
+            q = v[0]
+            end = v.find(q, 1)
+            v = v[1:end] if end != -1 else v[1:]
+        hex_val = normalize_hex(v)
+        if not hex_val:
+            continue
+        if section == "colors.primary" and k in ("background", "foreground"):
+            raw[k] = hex_val
+        elif section == "colors.normal" and k in ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"):
+            idx = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"].index(k)
+            raw[f"color{idx}"] = hex_val
+        elif section == "colors.bright" and k in ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"):
+            idx = 8 + ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"].index(k)
+            raw[f"color{idx}"] = hex_val
+    return raw
+
+
+def resolve_palette(theme_dir: Path) -> tuple[dict[str, str], str]:
+    """Resolve full Omarchy semantic palette and mode ('dark' | 'light')."""
+    colors_file = theme_dir / "colors.toml"
+    raw = parse_colors_toml(colors_file) if colors_file.is_file() else parse_alacritty_toml(theme_dir / "alacritty.toml")
+    if not raw:
+        raise ValueError(f"No readable colors.toml or alacritty.toml in {theme_dir}")
+
+    colors: dict[str, str] = {}
+    for k, v in raw.items():
+        if k in ("mode", "theme_type"):
+            colors[k] = v.lower()
+        else:
+            norm = normalize_hex(v)
+            if norm:
+                colors[k] = norm
+
+    # Legacy short-name aliases
+    for canon, legacy in (
+        ("background", "bg"),
+        ("dark_background", "dark_bg"),
+        ("darker_background", "darker_bg"),
+        ("lighter_background", "lighter_bg"),
+        ("foreground", "fg"),
+        ("dark_foreground", "dark_fg"),
+        ("light_foreground", "light_fg"),
+        ("bright_foreground", "bright_fg"),
+    ):
+        if canon not in colors and legacy in colors:
+            colors[canon] = colors[legacy]
+
+    if "background" not in colors and "color0" in colors:
+        colors["background"] = colors["color0"]
+    if "foreground" not in colors and "color7" in colors:
+        colors["foreground"] = colors["color7"]
+
+    if "background" not in colors or "foreground" not in colors:
+        raise ValueError(f"Theme in {theme_dir} is missing background or foreground color")
+
+    colors.setdefault("color0", colors["background"])
+    colors.setdefault("color7", colors["foreground"])
+
+    for sem, ansi in (
+        ("red", "color1"),
+        ("green", "color2"),
+        ("yellow", "color3"),
+        ("blue", "color4"),
+        ("magenta", "color5"),
+        ("cyan", "color6"),
+        ("bright_red", "color9"),
+        ("bright_green", "color10"),
+        ("bright_yellow", "color11"),
+        ("bright_blue", "color12"),
+        ("bright_magenta", "color13"),
+        ("bright_cyan", "color14"),
+    ):
+        if sem not in colors and ansi in colors:
+            colors[sem] = colors[ansi]
+
+    if "magenta" not in colors and "purple" in colors:
+        colors["magenta"] = colors["purple"]
+    if "bright_magenta" not in colors and "bright_purple" in colors:
+        colors["bright_magenta"] = colors["bright_purple"]
+
+    bg = colors["background"]
+    fg = colors["foreground"]
+
+    colors.setdefault("light_foreground", colors.get("color7", fg))
+    colors.setdefault("bright_foreground", colors.get("color15", fg))
+    colors.setdefault("lighter_background", colors.get("color0", bg))
+    colors.setdefault("dark_foreground", colors.get("color8", fg))
+    colors.setdefault("muted", colors.get("color8", colors["dark_foreground"]))
+    colors.setdefault("selection", colors.get("selection_background", colors.get("color8", colors.get("color0", bg))))
+    colors.setdefault("dark_background", mix_hex(bg, "#000000", 0.25))
+    colors.setdefault("darker_background", mix_hex(bg, "#000000", 0.50))
+
+    # Semantic hues fallback safely even for minimal or monochrome themes
+    colors.setdefault("blue", colors.get("accent", mix_hex(fg, bg, 0.3)))
+    colors.setdefault("red", mix_hex("#d14d41", bg, 0.15))
+    colors.setdefault("yellow", mix_hex("#d0a215", bg, 0.15))
+    colors.setdefault("green", mix_hex("#6ea844", bg, 0.15))
+    colors.setdefault("orange", colors["yellow"])
+    colors.setdefault("cyan", colors["blue"])
+    colors.setdefault("magenta", colors["blue"])
+    for base_hue in ("red", "yellow", "green", "cyan", "blue", "magenta"):
+        colors.setdefault(f"bright_{base_hue}", mix_hex(colors[base_hue], "#ffffff", 0.20))
+
+    colors.setdefault("accent", colors.get("color4", colors["blue"]))
+
+    # Resolve mode (mode -> theme_type -> light.mode -> luminance -> dark)
+    mode = colors.get("mode") or colors.get("theme_type")
+    if mode not in ("dark", "light"):
+        if (theme_dir / "light.mode").exists():
+            mode = "light"
+        else:
+            r, g, b = hex_to_rgb(bg)
+            mode = "light" if (r + g + b) > 382 else "dark"
+
+    return colors, mode
+
+
+def build_dark_roles(p: dict[str, str], synthetic: bool = False) -> dict[str, Any]:
+    """Build all 87 Ardia dark colorRoles from an Omarchy palette (or synthetic dark from light theme)."""
+    if synthetic:
+        bg = "#181920"
+        dark_bg = "#121318"
+        darker_bg = "#0c0d11"
+        lighter_bg = "#23252f"
+        fg = "#d8dce6"
+        bright_fg = "#f4f6fa"
+        muted = "#5c6375"
+        raw_accent = p["accent"]
+        accent = raw_accent if contrast_ratio(raw_accent, bg) >= 3.0 else mix_hex(raw_accent, "#ffffff", 0.35)
+        selection = mix_hex(bg, accent, 0.28)
+        red = p["red"] if contrast_ratio(p["red"], bg) >= 3.0 else mix_hex(p["red"], "#ffffff", 0.3)
+        yellow = p["yellow"] if contrast_ratio(p["yellow"], bg) >= 3.0 else mix_hex(p["yellow"], "#ffffff", 0.3)
+        green = p["green"] if contrast_ratio(p["green"], bg) >= 3.0 else mix_hex(p["green"], "#ffffff", 0.3)
+    else:
+        bg = p["background"]
+        dark_bg = p["dark_background"]
+        darker_bg = p["darker_background"]
+        lighter_bg = p["lighter_background"]
+        if lighter_bg == bg:
+            lighter_bg = mix_hex(bg, p["foreground"], 0.07)
+        fg = p["foreground"]
+        bright_fg = p["bright_foreground"]
+        muted = p["muted"]
+        accent = p["accent"]
+        selection = p["selection"]
+        red = p["bright_red"] if contrast_ratio(p["red"], bg) < 3.0 else p["red"]
+        yellow = p["bright_yellow"] if contrast_ratio(p["yellow"], bg) < 3.0 else p["yellow"]
+        green = p["bright_green"] if contrast_ratio(p["green"], bg) < 3.0 else p["green"]
+
+    text_primary = best_ink(bg, [bright_fg, fg, "#ffffff", "#000000"], min_ratio=4.5)
+    if contrast_ratio(text_primary, lighter_bg) < 4.5:
+        text_primary = best_ink(lighter_bg, ["#ffffff", bright_fg, fg, "#000000"], min_ratio=4.5)
+
+    on_accent = best_ink(accent, ["#ffffff", "#000000", darker_bg, text_primary], min_ratio=3.0)
+    go_button = accent if contrast_ratio(accent, bg) >= 2.2 else mix_hex(accent, text_primary, 0.35)
+    on_primary = best_ink(go_button, ["#000000", "#ffffff", darker_bg, text_primary], min_ratio=3.0)
+
+    tab_selected_bg = lighter_bg if contrast_ratio(lighter_bg, bg) >= 1.1 else mix_hex(bg, text_primary, 0.14)
+    tab_selected_text = best_ink(tab_selected_bg, [bright_fg, text_primary, "#ffffff", "#000000"], min_ratio=4.5)
+
+    sec_candidate = p["light_foreground"] if not synthetic else "#b2b8c8"
+    if contrast_ratio(sec_candidate, bg) < 3.2:
+        sec_candidate = mix_hex(bg, text_primary, 0.65)
+
+    return {
+        "grain": 0.006,
+        "card": rgba_str(dark_bg, 0.72),
+        "cardEdge": rgba_str(darker_bg, 0.55),
+        "divider": rgba_str(text_primary, 0.09),
+        "textPrimary": text_primary,
+        "textTab": rgba_str(text_primary, 0.82),
+        "textSecondary": rgba_str(sec_candidate, 0.80),
+        "textTertiary": rgba_str(text_primary, 0.44),
+        "icon": rgba_str(text_primary, 0.80),
+        "iconDisabled": rgba_str(text_primary, 0.32),
+        "mark": text_primary,
+        "tabHover": rgba_str(text_primary, 0.13),
+        "tabPressed": rgba_str(text_primary, 0.24),
+        "tabSelected": rgba_str(tab_selected_bg, 0.78),
+        "tabSelectedText": tab_selected_text,
+        "tabSelectedBorder": [rgba_str(accent, 0.35), rgba_str(text_primary, 0.14)],
+        "tabSelectedShadow": rgba_str(accent, 0.18),
+        "tabSelectedShadowRadius": 15,
+        "pinnedResting": rgba_str(text_primary, 0.09),
+        "pinnedRestingStroke": rgba_str(text_primary, 0.14),
+        "pinnedSelectedFill": rgba_str(accent, 0.26),
+        "pinnedSelectedRim": rgba_str(darker_bg, 0.85),
+        "pinnedSelectedOutline": rgba_str(accent, 0.38),
+        "toolbarHover": rgba_str(text_primary, 0.10),
+        "toolbarPressed": rgba_str(text_primary, 0.18),
+        "urlPill": rgba_str(text_primary, 0.07),
+        "panel": bg,
+        "panelBorder": rgba_str(text_primary, 0.12),
+        "panelShadowOpacity": 0.5,
+        "scrim": rgba_str(darker_bg, 0.50),
+        "rowSelected": rgba_str(accent, 0.22),
+        "rowHover": rgba_str(text_primary, 0.07),
+        "commandBarSelected": rgba_str(accent, 0.24),
+        "commandBarHover": rgba_str(text_primary, 0.10),
+        "selection": rgba_str(selection if selection != bg else accent, 0.72),
+        "placeholder": rgba_str(text_primary, 0.52),
+        "chipBorder": rgba_str(text_primary, 0.16),
+        "chipText": rgba_str(text_primary, 0.72),
+        "goButton": go_button,
+        "goButtonHover": mix_hex(go_button, "#ffffff", 0.18),
+        "goButtonPressed": mix_hex(go_button, darker_bg, 0.22),
+        "goButtonIdle": rgba_str(text_primary, 0.08),
+        "ntpBarSolid": lighter_bg,
+        "ntpBarBorder": rgba_str(text_primary, 0.14),
+        "accent": accent,
+        "faviconTile": rgba_str(text_primary, 0.16),
+        "dropZoneFill": rgba_str(accent, 0.08),
+        "popoverFill": rgba_str(lighter_bg, 0.96),
+        "popoverTint": rgba_str(bg, 0.76),
+        "popoverBorder": rgba_str(text_primary, 0.14),
+        "popoverRowPressed": rgba_str(text_primary, 0.12),
+        "promptFill": rgba_str(text_primary, 0.10),
+        "promptFillHover": rgba_str(text_primary, 0.14),
+        "promptFillPressed": rgba_str(text_primary, 0.18),
+        "toggleOff": rgba_str(text_primary, 0.16),
+        "tooltipFill": dark_bg,
+        "tooltipRing": rgba_str(darker_bg, 0.60),
+        "tooltipText": text_primary,
+        "onPrimary": on_primary,
+        "ringRadioFill": rgba_str(text_primary, 0.10),
+        "ringRadioBorder": rgba_str(text_primary, 0.25),
+        "ringRadioOn": accent,
+        "hudCloseFill": rgba_str(text_primary, 0.08),
+        "hudCloseHover": rgba_str(text_primary, 0.28),
+        "hudCloseBorder": rgba_str(text_primary, 0.14),
+        "hudCloseGlyph": rgba_str(text_primary, 0.90),
+        "groupFill": rgba_str(text_primary, 0.045),
+        "groupBorder": rgba_str(text_primary, 0.08),
+        "control": rgba_str(text_primary, 0.10),
+        "controlHover": rgba_str(text_primary, 0.15),
+        "controlPressed": rgba_str(text_primary, 0.22),
+        "controlBorder": rgba_str(text_primary, 0.10),
+        "field": rgba_str(darker_bg, 0.45),
+        "fieldBorder": rgba_str(text_primary, 0.14),
+        "switchOff": rgba_str(text_primary, 0.14),
+        "knobBorder": rgba_str(darker_bg, 0.20),
+        "formAccent": accent,
+        "formAccentPressed": mix_hex(accent, darker_bg, 0.24),
+        "onAccent": on_accent,
+        "destructive": red,
+        "warning": yellow,
+        "success": green,
+        "searchFlash": rgba_str(accent, 0.25),
+        "badgeFill": rgba_str(accent, 0.20),
+        "chipFill": rgba_str(text_primary, 0.10),
+        "progressTrack": muted,
+        "toastFill": rgba_str(lighter_bg, 0.92),
+    }
+
+
+def build_light_roles(p: dict[str, str], synthetic: bool = False) -> dict[str, Any]:
+    """Build all 87 Ardia light colorRoles from an Omarchy palette (or synthetic light from dark theme)."""
+    if synthetic:
+        bg = "#f7f8fa"
+        surface_alt = "#eef0f5"
+        fg = "#161822"
+        muted = "#b4bac6"
+        raw_accent = p["accent"]
+        accent = raw_accent if contrast_ratio(raw_accent, bg) >= 3.0 else mix_hex(raw_accent, "#000000", 0.35)
+        selection = mix_hex(bg, accent, 0.22)
+        red = p["red"] if contrast_ratio(p["red"], bg) >= 3.0 else mix_hex(p["red"], "#000000", 0.30)
+        yellow = p["yellow"] if contrast_ratio(p["yellow"], bg) >= 3.0 else mix_hex(p["yellow"], "#000000", 0.35)
+        green = p["green"] if contrast_ratio(p["green"], bg) >= 3.0 else mix_hex(p["green"], "#000000", 0.35)
+    else:
+        bg = p["background"]
+        surface_alt = p["dark_background"]
+        if surface_alt == bg:
+            surface_alt = mix_hex(bg, "#000000", 0.05)
+        fg = p["foreground"]
+        muted = p["muted"]
+        accent = p["accent"]
+        selection = p["selection"]
+        red = p["red"] if contrast_ratio(p["red"], bg) >= 3.0 else mix_hex(p["red"], "#000000", 0.30)
+        yellow = p["yellow"] if contrast_ratio(p["yellow"], bg) >= 3.0 else mix_hex(p["yellow"], "#000000", 0.35)
+        green = p["green"] if contrast_ratio(p["green"], bg) >= 3.0 else mix_hex(p["green"], "#000000", 0.35)
+
+    text_primary = best_ink(bg, [fg, p["bright_foreground"], "#000000", "#ffffff"], min_ratio=4.5)
+    if contrast_ratio(text_primary, surface_alt) < 4.5:
+        text_primary = best_ink(surface_alt, ["#000000", fg, "#ffffff"], min_ratio=4.5)
+
+    on_accent = best_ink(accent, ["#ffffff", "#000000", bg, text_primary], min_ratio=3.0)
+    go_button = accent if contrast_ratio(accent, bg) >= 2.2 else mix_hex(accent, text_primary, 0.35)
+    on_primary = best_ink(go_button, ["#ffffff", "#000000", bg, text_primary], min_ratio=3.0)
+
+    ntp_solid = mix_hex(bg, "#ffffff", 0.65)
+    tab_selected_fill = mix_hex(bg, "#ffffff", 0.72) if relative_luminance(bg) < 0.97 else surface_alt
+    tab_selected_text = best_ink(tab_selected_fill, [text_primary, "#000000", "#ffffff"], min_ratio=4.5)
+    control_fill = mix_hex(bg, "#ffffff", 0.80) if relative_luminance(bg) < 0.97 else "#ffffff"
+
+    return {
+        "grain": 0.03,
+        "card": rgba_str("#ffffff" if relative_luminance(bg) < 0.97 else surface_alt, 0.78),
+        "cardEdge": rgba_str(text_primary, 0.08),
+        "divider": rgba_str(text_primary, 0.09),
+        "textPrimary": text_primary,
+        "textTab": rgba_str(text_primary, 0.78),
+        "textSecondary": rgba_str(text_primary, 0.56),
+        "textTertiary": rgba_str(text_primary, 0.38),
+        "icon": rgba_str(text_primary, 0.78),
+        "iconDisabled": rgba_str(text_primary, 0.30),
+        "mark": text_primary,
+        "tabHover": rgba_str(text_primary, 0.07),
+        "tabPressed": rgba_str(text_primary, 0.13),
+        "tabSelected": rgba_str(tab_selected_fill, 0.85),
+        "tabSelectedText": tab_selected_text,
+        "tabSelectedBorder": [rgba_str("#ffffff", 0.95), rgba_str(text_primary, 0.08)],
+        "tabSelectedShadow": rgba_str(text_primary, 0.12),
+        "tabSelectedShadowRadius": 12.5,
+        "pinnedResting": rgba_str(text_primary, 0.05),
+        "pinnedRestingStroke": rgba_str(text_primary, 0.16),
+        "pinnedSelectedFill": rgba_str(accent, 0.16),
+        "pinnedSelectedRim": rgba_str(text_primary, 0.12),
+        "pinnedSelectedOutline": rgba_str(accent, 0.45),
+        "toolbarHover": rgba_str(text_primary, 0.06),
+        "toolbarPressed": rgba_str(text_primary, 0.10),
+        "urlPill": rgba_str(text_primary, 0.05),
+        "panel": bg,
+        "panelBorder": rgba_str(text_primary, 0.10),
+        "panelShadowOpacity": 0.18,
+        "scrim": rgba_str(text_primary, 0.15),
+        "rowSelected": rgba_str(accent, 0.14),
+        "rowHover": rgba_str(text_primary, 0.06),
+        "commandBarSelected": rgba_str(accent, 0.16),
+        "commandBarHover": rgba_str(text_primary, 0.05),
+        "selection": rgba_str(selection if selection != bg else accent, 0.35),
+        "placeholder": rgba_str(text_primary, 0.42),
+        "chipBorder": rgba_str(text_primary, 0.12),
+        "chipText": rgba_str(text_primary, 0.64),
+        "goButton": go_button,
+        "goButtonHover": mix_hex(go_button, "#000000", 0.12),
+        "goButtonPressed": mix_hex(go_button, "#000000", 0.22),
+        "goButtonIdle": rgba_str(text_primary, 0.06),
+        "ntpBarSolid": ntp_solid,
+        "ntpBarBorder": rgba_str(text_primary, 0.09),
+        "accent": accent,
+        "faviconTile": rgba_str(text_primary, 0.11),
+        "dropZoneFill": rgba_str(accent, 0.07),
+        "popoverFill": rgba_str(ntp_solid, 0.96),
+        "popoverTint": rgba_str(bg, 0.72),
+        "popoverBorder": rgba_str(text_primary, 0.12),
+        "popoverRowPressed": rgba_str(text_primary, 0.10),
+        "promptFill": rgba_str(text_primary, 0.06),
+        "promptFillHover": rgba_str(text_primary, 0.09),
+        "promptFillPressed": rgba_str(text_primary, 0.12),
+        "toggleOff": rgba_str(text_primary, 0.12),
+        "tooltipFill": ntp_solid,
+        "tooltipRing": rgba_str(text_primary, 0.12),
+        "tooltipText": text_primary,
+        "onPrimary": on_primary,
+        "ringRadioFill": ntp_solid,
+        "ringRadioBorder": rgba_str(text_primary, 0.22),
+        "ringRadioOn": accent,
+        "hudCloseFill": rgba_str(text_primary, 0.16),
+        "hudCloseHover": rgba_str(text_primary, 0.28),
+        "hudCloseBorder": rgba_str(text_primary, 0.08),
+        "hudCloseGlyph": "#ffffff",
+        "groupFill": rgba_str(text_primary, 0.03),
+        "groupBorder": rgba_str(text_primary, 0.08),
+        "control": control_fill,
+        "controlHover": mix_hex(control_fill, text_primary, 0.04),
+        "controlPressed": mix_hex(control_fill, text_primary, 0.09),
+        "controlBorder": rgba_str(text_primary, 0.14),
+        "field": control_fill,
+        "fieldBorder": rgba_str(text_primary, 0.14),
+        "switchOff": rgba_str(text_primary, 0.12),
+        "knobBorder": rgba_str(text_primary, 0.12),
+        "formAccent": accent,
+        "formAccentPressed": mix_hex(accent, "#000000", 0.18),
+        "onAccent": on_accent,
+        "destructive": red,
+        "warning": yellow,
+        "success": green,
+        "searchFlash": rgba_str(accent, 0.18),
+        "badgeFill": rgba_str(text_primary, 0.14),
+        "chipFill": rgba_str(text_primary, 0.06),
+        "progressTrack": muted,
+        "toastFill": rgba_str(ntp_solid, 0.94),
+    }
+
+
+def query_hyprland_rounding() -> int | None:
+    """Return Hyprland decoration:rounding integer if Hyprland is reachable."""
+    if not shutil.which("hyprctl"):
+        return None
+    cmd = ["hyprctl"]
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        cmd.extend(["--instance", "0"])
+    cmd.extend(["-j", "getoption", "decoration:rounding"])
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=1.5)
+        data = json.loads(out)
+        val = data.get("int")
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return None
+
+
+def corners_to_radius_block(rounding: int) -> dict[str, int]:
+    """Map Hyprland window corner rounding to Ardia metrics.radius bounds."""
+    r = max(0, int(rounding))
+    if r == 0:
+        return {"row": 0, "pinned": 0, "tile": 0, "control": 0, "toolbar": 0, "panel": 0, "sheet": 0}
+    return {
+        "control": min(4, r),
+        "toolbar": min(7, r),
+        "tile": min(8, r),
+        "row": min(10, r),
+        "pinned": min(10, r),
+        "panel": min(16, max(r, int(round(r * 1.25)))),
+        "sheet": min(20, max(r, int(round(r * 1.5)))),
+    }
+
+
+def query_omarchy_font() -> str | None:
+    """Resolve active monospace font from omarchy-font-current or fc-match."""
+    for cmd in (["omarchy-font-current"], ["fc-match", "monospace", "-f", "%{family}\n"]):
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=1.5)
+            first = out.splitlines()[0].split(",", 1)[0].strip() if out.strip() else ""
+            if first and len(first) <= 64 and FAMILY_RE.fullmatch(first):
+                return first
+        except (OSError, subprocess.SubprocessError, IndexError):
+            continue
+    return None
+
+
+def validate_theme(doc: Any, name: str = "omarchy.json") -> list[str]:
+    """Validate an Ardia theme dict identically to themeFile.ts + themeLook.ts."""
+    problems: list[str] = []
+    if not isinstance(doc, dict):
+        return [f"{name}: must be an object"]
+    for k in doc:
+        if k not in THEME_TOP_KEYS:
+            problems.append(f"{name}: {k} isn't a theme key")
+
+    for mode in ("dark", "light"):
+        if mode not in doc:
+            continue
+        block = doc[mode]
+        if not isinstance(block, dict):
+            problems.append(f"{name}: {mode} must be an object of colour roles")
+            continue
+        for role, val in block.items():
+            if role not in ALL_ROLES:
+                problems.append(f"{name}: {mode}.{role} isn't a colour role")
+            elif role in NUMBER_ROLES:
+                lo, hi = NUMBER_ROLES[role]
+                if not is_num(val) or val < lo or val > hi:
+                    problems.append(f"{name}: {mode}.{role} must be a number from {lo} to {hi}")
+            elif role in PAIR_ROLES:
+                if (
+                    not isinstance(val, list)
+                    or len(val) != 2
+                    or not all(isinstance(x, str) and COLOR_RE.fullmatch(x) for x in val)
+                ):
+                    problems.append(f"{name}: {mode}.{role} must be two colours")
+            else:
+                if not isinstance(val, str) or not COLOR_RE.fullmatch(val):
+                    problems.append(f"{name}: {mode}.{role} must be a valid colour")
+
+    if "type" in doc:
+        t = doc["type"]
+        if not isinstance(t, dict):
+            problems.append(f"{name}: type must be an object")
+        else:
+            allowed_type = {"family", "mono", "scale", "sizes", "weights"}
+            for k, v in t.items():
+                if k not in allowed_type:
+                    problems.append(f"{name}: type.{k} isn't a type key")
+                elif k in ("family", "mono"):
+                    if not isinstance(v, str) or not FAMILY_RE.fullmatch(v):
+                        problems.append(f"{name}: type.{k} must be a font family name (1-64 chars)")
+                elif k == "scale":
+                    if not is_num(v) or v < 0.85 or v > 1.3:
+                        problems.append(f"{name}: type.scale must be a number from 0.85 to 1.3")
+                elif k == "sizes":
+                    if not isinstance(v, dict):
+                        problems.append(f"{name}: type.sizes must be an object")
+                    else:
+                        for sk, sv in v.items():
+                            if sk not in TYPE_SIZE_BOUNDS:
+                                problems.append(f"{name}: type.sizes.{sk} isn't a text size key")
+                            else:
+                                lo, hi = TYPE_SIZE_BOUNDS[sk]
+                                if not is_num(sv) or sv < lo or sv > hi:
+                                    problems.append(f"{name}: type.sizes.{sk} must be {lo}..{hi}")
+                elif k == "weights":
+                    if not isinstance(v, dict):
+                        problems.append(f"{name}: type.weights must be an object")
+                    else:
+                        for wk, wv in v.items():
+                            if wk not in ("regular", "medium", "semibold", "bold"):
+                                problems.append(f"{name}: type.weights.{wk} isn't a weight key")
+                            else:
+                                ws = str(wv) if isinstance(wv, int) and not isinstance(wv, bool) else wv
+                                if not isinstance(ws, str) or ws not in FONT_WEIGHTS:
+                                    problems.append(f"{name}: type.weights.{wk} must be 100..900")
+
+    if "metrics" in doc:
+        m = doc["metrics"]
+        if not isinstance(m, dict):
+            problems.append(f"{name}: metrics must be an object")
+        else:
+            metric_bounds = {
+                "rowHeight": (24, 56),
+                "rowGap": (0, 12),
+                "pinnedHeight": (28, 72),
+                "sidebarWidth": (160, 400),
+            }
+            for k, v in m.items():
+                if k in metric_bounds:
+                    lo, hi = metric_bounds[k]
+                    if not is_num(v) or v < lo or v > hi:
+                        problems.append(f"{name}: metrics.{k} must be {lo}..{hi}")
+                elif k == "radius":
+                    if not isinstance(v, dict):
+                        problems.append(f"{name}: metrics.radius must be an object")
+                    else:
+                        for rk, rv in v.items():
+                            if rk not in RADIUS_BOUNDS:
+                                problems.append(f"{name}: metrics.radius.{rk} isn't a radius key")
+                            else:
+                                lo, hi = RADIUS_BOUNDS[rk]
+                                if not is_num(rv) or rv < lo or rv > hi:
+                                    problems.append(f"{name}: metrics.radius.{rk} must be {lo}..{hi}")
+                else:
+                    problems.append(f"{name}: metrics.{k} isn't a metrics key")
+
+    if "layout" in doc:
+        ly = doc["layout"]
+        if not isinstance(ly, dict):
+            problems.append(f"{name}: layout must be an object")
+        else:
+            for k, v in ly.items():
+                if k == "hide":
+                    if not isinstance(v, list) or not all(isinstance(p, str) and p in CHROME_PARTS for p in v):
+                        problems.append(f"{name}: layout.hide must list valid chrome parts")
+                elif k in ("addressField", "newTab"):
+                    if not isinstance(v, str) or v not in PLACES:
+                        problems.append(f"{name}: layout.{k} must be top or bottom")
+                else:
+                    problems.append(f"{name}: layout.{k} isn't a layout key")
+
+    if "icons" in doc:
+        ic = doc["icons"]
+        if not isinstance(ic, dict):
+            problems.append(f"{name}: icons must be an object")
+        else:
+            for ik, iv in ic.items():
+                if not SYMBOL_RE.fullmatch(ik) or not isinstance(iv, str) or not SYMBOL_RE.fullmatch(iv):
+                    problems.append(f"{name}: icons.{ik} must map SF Symbol names")
+
+    return problems
+
+
+def validate_config(doc: Any, name: str = "config.json") -> list[str]:
+    problems: list[str] = []
+    if not isinstance(doc, dict):
+        return [f"{name}: must be an object"]
+    if "theme" in doc and doc["theme"] is not None:
+        t = doc["theme"]
+        if not isinstance(t, str) or not (THEME_NAME_RE.fullmatch(t) or PLUGIN_THEME_RE.fullmatch(t)):
+            problems.append(f"{name}: theme must be a valid theme name or null")
+    if "settings" in doc:
+        s = doc["settings"]
+        if not isinstance(s, dict):
+            problems.append(f"{name}: settings must be an object")
+        elif "appearance" in s and s["appearance"] not in ("auto", "light", "dark"):
+            problems.append(f"{name}: settings.appearance must be auto, light, or dark")
+    return problems
+
+
+def atomic_write_json(path: Path, data: dict[str, Any], force: bool = False) -> bool:
+    """Write JSON atomically following symlinks; skip if unchanged unless force=True."""
+    payload = json.dumps(data, indent=2) + "\n"
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not force and target.is_file():
+        try:
+            if target.read_text(encoding="utf-8") == payload:
+                return False
+        except OSError:
+            pass
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def find_theme_dir(theme_arg: str | None, paths: dict[str, Path]) -> tuple[Path, str, Path | None]:
+    """Locate (theme_dir, slug, source_override_dir)."""
+    if theme_arg:
+        candidate = Path(theme_arg).expanduser()
+        if candidate.is_file():
+            d = candidate.parent
+            return d, d.name, d
+        if candidate.is_dir():
+            resolved = candidate.resolve()
+            current_dirs = {
+                p.resolve()
+                for p in (paths["omarchy_current_theme"], paths["omarchy_legacy_theme"])
+                if p.exists()
+            }
+            if resolved in current_dirs:
+                slug = (
+                    paths["omarchy_current_name"].read_text(encoding="utf-8", errors="replace").strip()
+                    if paths["omarchy_current_name"].is_file()
+                    else resolved.name
+                )
+                src_override = None
+                for base in (paths["omarchy_user_themes"], paths["omarchy_system_themes"]):
+                    cand = base / slug
+                    if cand.is_dir():
+                        src_override = cand
+                        break
+                return candidate, slug or resolved.name, src_override
+            return candidate, candidate.name, candidate
+        slug = re.sub(r"<[^>]+>", "", theme_arg).strip().lower().replace(" ", "-")
+        for base in (paths["omarchy_user_themes"], paths["omarchy_system_themes"]):
+            for name in (theme_arg, slug):
+                p = base / name
+                if p.is_dir():
+                    return p, p.name, p
+        raise FileNotFoundError(f"Omarchy theme not found: {theme_arg}")
+
+    for current in (paths["omarchy_current_theme"], paths["omarchy_legacy_theme"]):
+        if current.is_dir() and ((current / "colors.toml").is_file() or (current / "alacritty.toml").is_file()):
+            slug = ""
+            if paths["omarchy_current_name"].is_file():
+                slug = paths["omarchy_current_name"].read_text(encoding="utf-8", errors="replace").strip()
+            if not slug:
+                slug = current.resolve().name
+            src_override = None
+            for base in (paths["omarchy_user_themes"], paths["omarchy_system_themes"]):
+                cand = base / slug
+                if cand.is_dir():
+                    src_override = cand
+                    break
+            return current, slug, src_override
+
+    raise FileNotFoundError("No active Omarchy theme found in ~/.local/state/omarchy/current/theme")
+
+
+def merge_custom_ardia(
+    generated: dict[str, Any],
+    source_dir: Path | None,
+    has_live_corners: bool,
+    has_live_font: bool,
+    sync_font_mode: str,
+) -> None:
+    """Merge a theme-author-shipped custom ardia.json from the theme source directory."""
+    if not source_dir:
+        return
+    custom_file = source_dir / "ardia.json"
+    if not custom_file.is_file():
+        return
+    try:
+        custom = json.loads(custom_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"omarchy-ardia-sync: warning: ignoring invalid {custom_file}: {exc}", file=sys.stderr)
+        return
+    probs = validate_theme(custom, str(custom_file))
+    if probs:
+        print(f"omarchy-ardia-sync: warning: skipping invalid {custom_file}: {'; '.join(probs[:3])}", file=sys.stderr)
+        return
+
+    for mode in ("dark", "light"):
+        if isinstance(custom.get(mode), dict):
+            generated.setdefault(mode, {}).update(custom[mode])
+
+    for block in ("layout", "icons"):
+        if isinstance(custom.get(block), dict):
+            generated[block] = custom[block]
+
+    if isinstance(custom.get("metrics"), dict):
+        m_out = dict(generated.get("metrics") or {})
+        for k, v in custom["metrics"].items():
+            if k == "radius" and isinstance(v, dict):
+                if not has_live_corners or "radius" not in m_out:
+                    m_out["radius"] = v
+            else:
+                m_out[k] = v
+        if m_out:
+            generated["metrics"] = m_out
+
+    if isinstance(custom.get("type"), dict):
+        t_out = dict(generated.get("type") or {})
+        for k, v in custom["type"].items():
+            if k == "mono" and has_live_font and "mono" in t_out:
+                continue
+            if k == "family" and has_live_font and sync_font_mode == "all" and "family" in t_out:
+                continue
+            t_out[k] = v
+        if t_out:
+            generated["type"] = t_out
+
+
+class ControlSocketClient:
+    """Line-delimited JSON-RPC client for ArdiaControl.sock (keeps write side open while reading)."""
+
+    def __init__(self, sock_path: Path, timeout: float = 2.0) -> None:
+        self.sock_path = sock_path
+        self.timeout = timeout
+        self._sock: socket.socket | None = None
+        self._buf = b""
+        self._next_id = 1
+
+    def __enter__(self) -> "ControlSocketClient":
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(str(self.sock_path))
+        self._sock = s
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        assert self._sock is not None
+        req_id = self._next_id
+        self._next_id += 1
+        line = json.dumps({"id": req_id, "method": method, "params": params or {}}, separators=(",", ":")) + "\n"
+        self._sock.sendall(line.encode("utf-8"))
+        while True:
+            while b"\n" in self._buf:
+                raw_line, self._buf = self._buf.split(b"\n", 1)
+                if not raw_line:
+                    continue
+                msg = json.loads(raw_line.decode("utf-8"))
+                if msg.get("id") == req_id:
+                    if "error" in msg:
+                        err = msg["error"]
+                        raise RuntimeError(f"{method} failed ({err.get('code')}): {err.get('message')}")
+                    return msg.get("result")
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise EOFError(f"ArdiaControl.sock closed before replying to {method}")
+            self._buf += chunk
+
+
+def hex_to_unit_color(color: str) -> dict[str, float]:
+    r, g, b = hex_to_rgb(color)
+    return {
+        "r": round(r / 255.0, 4),
+        "g": round(g / 255.0, 4),
+        "b": round(b / 255.0, 4),
+        "a": 1.0,
+    }
+
+
+def build_profile_theme(palette: dict[str, str], mode: str, gradient_mode: str) -> dict[str, Any]:
+    """Construct an Ardia ProfileTheme that renders exact Omarchy background/accent colors."""
+    bg = palette["background"]
+    dark_bg = palette["dark_background"]
+    if gradient_mode == "flat":
+        c0 = bg
+        c1 = bg
+    else:
+        if mode == "dark":
+            c0 = mix_hex(bg, palette["accent"], 0.08)
+            c1 = dark_bg if dark_bg != bg else mix_hex(bg, "#000000", 0.14)
+        else:
+            c0 = bg
+            c1 = mix_hex(dark_bg if dark_bg != bg else mix_hex(bg, "#000000", 0.06), palette["accent"], 0.06)
+
+    return {
+        "stops": [
+            {"color": hex_to_unit_color(c0), "x": 0.25, "y": 0.25},
+            {"color": hex_to_unit_color(c1), "x": 0.75, "y": 0.75},
+        ],
+        "intensity": 1.0,
+        "grain": 0.0,
+        "texture": "grain",
+        "translucency": 0.0,
+        "angle": 135,
+        "mode": mode,
+    }
+
+
+def sync_backdrop_via_socket(
+    paths: dict[str, Path],
+    palette: dict[str, str],
+    mode: str,
+    backdrop_scope: str,
+    gradient_mode: str,
+    verbose: bool = False,
+) -> bool:
+    """Update running Ardia profile looks through ArdiaControl.sock; returns True if applied."""
+    if backdrop_scope == "off":
+        return False
+    sock_path = paths["ardia_sock"]
+    if not sock_path.exists():
+        if verbose:
+            print(f"omarchy-ardia-sync: control socket not present at {sock_path}", file=sys.stderr)
+        return False
+
+    profile_theme = build_profile_theme(palette, mode, gradient_mode)
+    try:
+        with ControlSocketClient(sock_path) as client:
+            client.call("hello", {"protocol": 4})
+            profiles = client.call("profiles.list", {})
+            if not isinstance(profiles, list) or not profiles:
+                return False
+
+            targets = profiles if backdrop_scope == "all" else [p for p in profiles if p.get("default")]
+            if not targets:
+                targets = [profiles[0]]
+
+            backup_path = paths["backup_looks"]
+            if not backup_path.exists():
+                snapshot = {
+                    p["id"]: {"color": p.get("color", "plum"), "theme": p.get("theme")}
+                    for p in profiles
+                    if isinstance(p, dict) and "id" in p
+                }
+                atomic_write_json(backup_path, snapshot, force=True)
+
+            for p in targets:
+                pid = p.get("id")
+                if not isinstance(pid, str):
+                    continue
+                client.call("profiles.setLook", {"profile": pid, "theme": profile_theme})
+        return True
+    except (OSError, EOFError, ValueError, RuntimeError) as exc:
+        if verbose:
+            print(f"omarchy-ardia-sync: backdrop socket skipped ({exc})", file=sys.stderr)
+        return False
+
+
+def restore_ardia(paths: dict[str, Path], remove_theme: bool = False, verbose: bool = False) -> int:
+    """Restore config.json and any saved profile looks."""
+    config_file = paths["ardia_config_dir"] / "config.json"
+    if config_file.is_file():
+        try:
+            doc = json.loads(config_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"omarchy-ardia-sync: cannot parse {config_file}: {exc}", file=sys.stderr)
+            return 1
+        if isinstance(doc, dict) and doc.get("theme") == "omarchy":
+            doc["theme"] = None
+            atomic_write_json(config_file, doc, force=True)
+            if verbose:
+                print(f"Restored {config_file} theme -> null")
+
+    if remove_theme:
+        theme_file = paths["ardia_config_dir"] / "themes" / "omarchy.json"
+        if theme_file.exists() or theme_file.is_symlink():
+            theme_file.unlink()
+            if verbose:
+                print(f"Removed {theme_file}")
+
+    backup_path = paths["backup_looks"]
+    if backup_path.is_file() and paths["ardia_sock"].exists():
+        try:
+            saved = json.loads(backup_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                with ControlSocketClient(paths["ardia_sock"]) as client:
+                    client.call("hello", {"protocol": 4})
+                    current_profiles = {p["id"] for p in (client.call("profiles.list", {}) or []) if isinstance(p, dict) and "id" in p}
+                    for pid, look in saved.items():
+                        if pid not in current_profiles or not isinstance(look, dict):
+                            continue
+                        params: dict[str, Any] = {"profile": pid}
+                        if "color" in look:
+                            params["color"] = look["color"]
+                        if "theme" in look:
+                            params["theme"] = look["theme"]
+                        client.call("profiles.setLook", params)
+                backup_path.unlink(missing_ok=True)
+                if verbose:
+                    print("Restored original Ardia profile looks")
+        except (OSError, EOFError, ValueError, RuntimeError) as exc:
+            print(f"omarchy-ardia-sync: warning: couldn't restore profile looks ({exc})", file=sys.stderr)
+    elif remove_theme and backup_path.is_file():
+        backup_path.unlink(missing_ok=True)
+
+    return 0
+
+
+def check_ardia_files(paths: dict[str, Path]) -> int:
+    """Validate installed config.json and themes/omarchy.json against Ardia schemas."""
+    cfg_dir = paths["ardia_config_dir"]
+    cfg_file = cfg_dir / "config.json"
+    theme_file = cfg_dir / "themes" / "omarchy.json"
+    problems: list[str] = []
+
+    if cfg_file.is_file():
+        try:
+            cfg_doc = json.loads(cfg_file.read_text(encoding="utf-8"))
+            problems.extend(validate_config(cfg_doc, str(cfg_file)))
+        except (OSError, ValueError) as exc:
+            problems.append(f"{cfg_file}: isn't valid JSON ({exc})")
+    else:
+        problems.append(f"{cfg_file}: missing")
+
+    if theme_file.is_file():
+        try:
+            th_doc = json.loads(theme_file.read_text(encoding="utf-8"))
+            problems.extend(validate_theme(th_doc, str(theme_file)))
+        except (OSError, ValueError) as exc:
+            problems.append(f"{theme_file}: isn't valid JSON ({exc})")
+    else:
+        problems.append(f"{theme_file}: missing")
+
+    if problems:
+        for p in problems:
+            print(p, file=sys.stderr)
+        return 1
+    print("OK: Ardia config.json and themes/omarchy.json are valid.")
+    return 0
+
+
+def acquire_lock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+")
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    return handle
+
+
+def build_theme_document(
+    palette: dict[str, str],
+    mode: str,
+    corners: int | None,
+    font_name: str | None,
+    sync_font_mode: str,
+    source_dir: Path | None,
+) -> dict[str, Any]:
+    if mode == "dark":
+        dark_roles = build_dark_roles(palette, synthetic=False)
+        light_roles = build_light_roles(palette, synthetic=True)
+    else:
+        dark_roles = build_dark_roles(palette, synthetic=True)
+        light_roles = build_light_roles(palette, synthetic=False)
+
+    doc: dict[str, Any] = {
+        "$schema": "../theme.schema.json",
+        "dark": dark_roles,
+        "light": light_roles,
+    }
+
+    if font_name and sync_font_mode != "off":
+        type_block: dict[str, Any] = {"mono": font_name}
+        if sync_font_mode == "all":
+            type_block["family"] = font_name
+        doc["type"] = type_block
+
+    if corners is not None:
+        doc["metrics"] = {"radius": corners_to_radius_block(corners)}
+
+    merge_custom_ardia(
+        doc,
+        source_dir,
+        has_live_corners=corners is not None,
+        has_live_font=bool(font_name and sync_font_mode != "off"),
+        sync_font_mode=sync_font_mode,
+    )
+    return doc
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Sync Omarchy theme to Ardia browser.")
+    parser.add_argument("--theme", help="Path to Omarchy theme dir / colors.toml, or theme name/slug")
+    parser.add_argument("--backdrop", choices=["all", "default", "off"], help="Profile backdrop sync target")
+    parser.add_argument("--corners", help="Hyprland corner radius int, 'auto', or 'off'")
+    parser.add_argument("--font", help="Font family name, 'auto', or 'off'")
+    parser.add_argument("--hook", action="store_true", help="Hook mode: exit cleanly if Ardia is not present")
+    parser.add_argument(
+        "--activate",
+        action="store_true",
+        help="Explicitly set theme='omarchy' in config.json even in --hook mode",
+    )
+    parser.add_argument(
+        "--hook-font",
+        help="Font family passed by omarchy-hook font-set (ignored if OMARCHY_ARDIA_SYNC_FONT=off)",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Print generated JSON without writing files")
+    parser.add_argument("--check", action="store_true", help="Validate existing Ardia config and omarchy theme")
+    parser.add_argument("--restore", action="store_true", help="Restore config.json and original profile looks")
+    parser.add_argument("--remove-theme", action="store_true", help="With --restore, delete themes/omarchy.json")
+    parser.add_argument("--force", action="store_true", help="Rewrite files even if unchanged")
+    parser.add_argument("--no-lock", action="store_true", help="Skip acquiring omarchy-theme-set.lock")
+    parser.add_argument("--verbose", action="store_true", help="Log detailed actions")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    paths = resolve_paths()
+    conf = load_user_conf(paths["omarchy_conf"])
+
+    if args.check:
+        return check_ardia_files(paths)
+
+    if args.restore:
+        lock_handle = None if args.no_lock else acquire_lock(paths["theme_lock"])
+        try:
+            return restore_ardia(paths, remove_theme=args.remove_theme, verbose=args.verbose)
+        finally:
+            if lock_handle is not None:
+                lock_handle.close()
+
+    if args.hook and not paths["ardia_data"].is_dir():
+        return 0
+
+    backdrop_scope = args.backdrop or conf["OMARCHY_ARDIA_BACKDROP"]
+    gradient_mode = conf["OMARCHY_ARDIA_ACCENT_GRADIENT"]
+    sync_appearance = conf["OMARCHY_ARDIA_SYNC_APPEARANCE"] != "0"
+    sync_corners_cfg = conf["OMARCHY_ARDIA_SYNC_CORNERS"] != "0"
+    sync_font_mode = conf["OMARCHY_ARDIA_SYNC_FONT"]
+
+    lock_handle = None if (args.no_lock or args.dry_run) else acquire_lock(paths["theme_lock"])
+    try:
+        theme_dir, slug, source_dir = find_theme_dir(args.theme, paths)
+        palette, mode = resolve_palette(theme_dir)
+
+        corners: int | None = None
+        if args.corners == "off" or (args.corners is None and not sync_corners_cfg):
+            corners = None
+        elif args.corners and args.corners != "auto":
+            try:
+                corners = max(0, int(args.corners))
+            except ValueError:
+                print(f"omarchy-ardia-sync: invalid --corners value: {args.corners}", file=sys.stderr)
+                return 2
+        else:
+            corners = query_hyprland_rounding()
+
+        font_name: str | None = None
+        if args.font == "off" or (args.font is None and sync_font_mode == "off"):
+            font_name = None
+        elif args.font and args.font != "auto":
+            candidate_font = args.font.strip()
+            if FAMILY_RE.fullmatch(candidate_font) and len(candidate_font) <= 64:
+                font_name = candidate_font
+            else:
+                print(f"omarchy-ardia-sync: invalid font name: {args.font}", file=sys.stderr)
+                return 2
+        elif args.hook_font and args.hook_font.strip():
+            candidate_font = args.hook_font.strip().split(",", 1)[0].strip()
+            if FAMILY_RE.fullmatch(candidate_font) and len(candidate_font) <= 64:
+                font_name = candidate_font
+            else:
+                font_name = query_omarchy_font()
+        else:
+            font_name = query_omarchy_font()
+
+        theme_doc = build_theme_document(palette, mode, corners, font_name, sync_font_mode, source_dir)
+        theme_problems = validate_theme(theme_doc, "themes/omarchy.json")
+        if theme_problems:
+            for prob in theme_problems:
+                print(f"omarchy-ardia-sync: validation error: {prob}", file=sys.stderr)
+            return 1
+
+        cfg_file = paths["ardia_config_dir"] / "config.json"
+        cfg_exists = cfg_file.is_file()
+        if cfg_exists:
+            try:
+                cfg_doc = json.loads(cfg_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(f"omarchy-ardia-sync: refusing to overwrite malformed {cfg_file}: {exc}", file=sys.stderr)
+                return 1
+            if not isinstance(cfg_doc, dict):
+                print(f"omarchy-ardia-sync: refusing to overwrite non-object {cfg_file}", file=sys.stderr)
+                return 1
+        else:
+            cfg_doc = {"$schema": "./config.schema.json", "settings": {}}
+
+        should_manage_config = (
+            not args.hook
+            or args.activate
+            or not cfg_exists
+            or cfg_doc.get("theme") == "omarchy"
+        )
+
+        if should_manage_config:
+            cfg_doc.setdefault("$schema", "./config.schema.json")
+            cfg_doc["theme"] = "omarchy"
+            if sync_appearance:
+                settings = cfg_doc.get("settings")
+                if not isinstance(settings, dict):
+                    settings = {}
+                    cfg_doc["settings"] = settings
+                settings["appearance"] = mode
+
+            cfg_problems = validate_config(cfg_doc, "config.json")
+            if cfg_problems:
+                for prob in cfg_problems:
+                    print(f"omarchy-ardia-sync: validation error: {prob}", file=sys.stderr)
+                return 1
+
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "themeSlug": slug,
+                        "mode": mode,
+                        "managedConfig": should_manage_config,
+                        "theme": theme_doc,
+                        "config": cfg_doc,
+                        "profileTheme": build_profile_theme(palette, mode, gradient_mode)
+                        if (backdrop_scope != "off" and should_manage_config)
+                        else None,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        theme_path = paths["ardia_config_dir"] / "themes" / "omarchy.json"
+        theme_changed = atomic_write_json(theme_path, theme_doc, force=args.force)
+        cfg_changed = atomic_write_json(cfg_file, cfg_doc, force=args.force) if should_manage_config else False
+
+        # Release omarchy-theme-set.lock before slow/busy socket IPC.
+        if lock_handle is not None:
+            lock_handle.close()
+            lock_handle = None
+
+        backdrop_applied = (
+            sync_backdrop_via_socket(paths, palette, mode, backdrop_scope, gradient_mode, verbose=args.verbose)
+            if should_manage_config
+            else False
+        )
+
+        if args.verbose:
+            cfg_status = "updated" if cfg_changed else ("unchanged" if should_manage_config else "preserved")
+            print(
+                f"Synced Omarchy theme '{slug}' ({mode}): "
+                f"theme={'updated' if theme_changed else 'unchanged'}, "
+                f"config={cfg_status}, "
+                f"backdrop={'applied' if backdrop_applied else 'skipped'}"
+            )
+        return 0
+    except FileNotFoundError as exc:
+        if args.hook:
+            return 0
+        print(f"omarchy-ardia-sync: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        if exc.errno == errno.EACCES:
+            print(f"omarchy-ardia-sync: permission denied: {exc}", file=sys.stderr)
+            return 1
+        raise
+    finally:
+        if lock_handle is not None:
+            lock_handle.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

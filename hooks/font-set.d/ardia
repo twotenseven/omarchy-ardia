@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+resolve_sync() {
+  if command -v omarchy-ardia-sync >/dev/null 2>&1; then
+    command -v omarchy-ardia-sync
+    return 0
+  fi
+
+  local xdg_bin="${XDG_BIN_HOME:-$HOME/.local/bin}/omarchy-ardia-sync"
+  if [[ -x "$xdg_bin" ]]; then
+    printf '%s\n' "$xdg_bin"
+    return 0
+  fi
+
+  local script_path="${BASH_SOURCE[0]}"
+  if [[ -L "$script_path" ]]; then
+    local link_dir
+    link_dir="$(cd -- "$(dirname -- "$script_path")" && pwd)"
+    local link_target
+    link_target="$(readlink "$script_path")"
+    [[ "$link_target" == /* ]] || link_target="$link_dir/$link_target"
+    local repo_bin
+    repo_bin="$(cd -- "$(dirname -- "$link_target")/../.." && pwd)/bin/omarchy-ardia-sync"
+    if [[ -x "$repo_bin" ]]; then
+      printf '%s\n' "$repo_bin"
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+if sync_bin="$(resolve_sync)"; then
+  if [[ -n "${1:-}" ]]; then
+    exec "$sync_bin" --hook --hook-font "$1"
+  fi
+  exec "$sync_bin" --hook
+fi
+exit 0

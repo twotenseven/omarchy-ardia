@@ -1,0 +1,29 @@
+# Omarchy-Ardia Integration Configuration (~/.config/omarchy/ardia.conf)
+# Environment variables override values set here.
+
+# Sync profile sidebar/window backdrop via ArdiaControl.sock:
+#   all     - update every profile's backdrop (default)
+#   default - update only Ardia's default profile
+#   off     - keep your manual Ardia profile colors/gradients untouched
+OMARCHY_ARDIA_BACKDROP="all"
+
+# Sidebar backdrop gradient style:
+#   subtle  - gentle tint from background + accent toward dark_background (default)
+#   flat    - solid background color with zero gradient shift
+OMARCHY_ARDIA_ACCENT_GRADIENT="subtle"
+
+# Sync Ardia's light/dark appearance setting (settings.appearance) to Omarchy mode:
+#   1 - enabled (default)
+#   0 - disabled
+OMARCHY_ARDIA_SYNC_APPEARANCE="1"
+
+# Sync Hyprland decoration:rounding corners into Ardia metrics.radius:
+#   1 - enabled (default)
+#   0 - disabled
+OMARCHY_ARDIA_SYNC_CORNERS="1"
+
+# Sync Omarchy's active font (omarchy-font-current) into Ardia's type block:
+#   mono - sync monospace font into type.mono only (default)
+#   all  - sync active font into both type.mono and type.family
+#   off  - keep Ardia's built-in system typography
+OMARCHY_ARDIA_SYNC_FONT="mono"
